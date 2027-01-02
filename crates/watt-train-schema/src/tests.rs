@@ -192,7 +192,9 @@ fn cli_flags_parse_back_through_the_same_table() {
 #[test]
 fn validate_checks_ranges_modes_and_safety() {
     let mut job = wt02_job();
-    job.wt02.as_mut().unwrap().loops = Some(5);
+    job.wt02.as_mut().unwrap().loops = Some(8);
+    assert!(job.validate().is_ok());
+    job.wt02.as_mut().unwrap().loops = Some(9);
     assert_eq!(job.validate().unwrap_err().field, "loops");
 
     let mut job = wt02_job();

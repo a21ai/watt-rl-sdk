@@ -429,6 +429,7 @@ fn policy_compute_cost(p: &RuntimePolicy) -> u64 {
         RuntimePolicy::DeltaNet(dn) => {
             let h = dn.hidden as u64;
             let l = dn.num_layers.max(1) as u64;
+            let loops = dn.loops.max(1) as u64;
             let base = 4 * h * h;
             let moe = if dn.moe_experts > 0 && dn.moe_top_k > 0 {
                 // Batched MoE streams up to `min(moe_experts, 4 * top_k)` active experts per wave.
@@ -437,7 +438,7 @@ fn policy_compute_cost(p: &RuntimePolicy) -> u64 {
             } else {
                 0
             };
-            (l * (base + moe)).max(1)
+            (loops * l * (base + moe)).max(1)
         }
         RuntimePolicy::MultiHead(mh) => {
             let h = mh.hidden as u64;
@@ -2406,11 +2407,13 @@ impl MemberCore {
                     e,
                 )?;
                 let st = attached.state_mut();
+                let mut ran = 1u8;
                 if let RuntimePolicy::DeltaNet(p) = &ch.policy {
-                    p.step_event_with(
+                    ran = p.step_event_adaptive_with(
                         io.obs,
                         &ev,
                         st,
+                        adaptive,
                         ch.quant.as_ref().and_then(BulkQuant::as_deltanet),
                         runner,
                     );
@@ -2428,7 +2431,7 @@ impl MemberCore {
                         }
                     }
                 }
-                Ok(1)
+                Ok(ran)
             }
             ShardStates::Empty => Ok(0),
         }
@@ -2763,17 +2766,15 @@ impl MemberCore {
             slots,
         };
         let ran = match &ch.policy {
-            RuntimePolicy::DeltaNet(p) => {
-                p.step_events_batch_with(
-                    batch,
-                    &ws.obs[..batch * obs_dim],
-                    &ev_inputs[..batch],
-                    ch.quant.as_ref().and_then(BulkQuant::as_deltanet),
-                    &mut ws.bufs,
-                    &mut access,
-                );
-                1
-            }
+            RuntimePolicy::DeltaNet(p) => p.step_events_batch_with(
+                batch,
+                &ws.obs[..batch * obs_dim],
+                &ev_inputs[..batch],
+                adaptive,
+                ch.quant.as_ref().and_then(BulkQuant::as_deltanet),
+                &mut ws.bufs,
+                &mut access,
+            ),
             RuntimePolicy::MultiHead(p) => p.step_events_batch_with(
                 batch,
                 &ws.obs[..batch * obs_dim],

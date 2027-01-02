@@ -553,6 +553,7 @@ fn deltanet_and_mingru_ref_weight_safetensors_roundtrip() {
         hidden: h,
         n_heads,
         num_layers: 1,
+        loops: 1,
         moe_experts: 0,
         moe_top_k: 0,
         moe_ff: 0,

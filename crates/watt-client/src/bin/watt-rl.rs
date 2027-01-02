@@ -1633,6 +1633,16 @@ fn train_loop(args: &[String]) -> Result<String, String> {
             }
             Err(e) if e.contains(": HTTP 409") => {
                 pending_rid = None;
+                if e.contains("\"saturated\":true") || e.contains("\"saturated\": true") {
+                    if as_json {
+                        say(&json!({ "project": p, "saturated": true }).to_string());
+                    } else {
+                        say(&format!(
+                            "{p}: training saturated on current dataset; exiting loop cleanly"
+                        ));
+                    }
+                    return Ok(String::new());
+                }
                 if !std::mem::replace(&mut waiting, true) && !as_json {
                     say(&format!("{p}: a sweep is running; waiting for it to end"));
                 }

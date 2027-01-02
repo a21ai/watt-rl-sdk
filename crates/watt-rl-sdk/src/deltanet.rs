@@ -98,6 +98,10 @@ pub struct DeltaNetState {
     pub moe_hidden: Vec<f32>,
     pub moe_out: Vec<f32>,
     pub moe_acc: Vec<f32>,
+    /// Reusable encoded-input scratch `[hidden]` for looped depth (`loops > 1`, `0` allocs).
+    pub enc: Vec<f32>,
+    /// Reusable previous-loop latent `[hidden]` for adaptive-depth halting (`0` allocs).
+    pub prev_x: Vec<f32>,
 }
 
 impl DeltaNetState {
@@ -113,6 +117,8 @@ impl DeltaNetState {
             proj: vec![0.0; 3 * hidden + 2 * n_heads],
             o: vec![0.0; hidden],
             swa_slot_map: vec![usize::MAX; num_layers],
+            enc: vec![0.0; hidden],
+            prev_x: vec![0.0; hidden],
             ..Self::default()
         }
     }
@@ -161,6 +167,16 @@ impl DeltaNetState {
             },
             o: vec![0.0; policy.hidden],
             swa_slot_map,
+            enc: if alloc_scratch {
+                vec![0.0; policy.hidden]
+            } else {
+                Vec::new()
+            },
+            prev_x: if alloc_scratch {
+                vec![0.0; policy.hidden]
+            } else {
+                Vec::new()
+            },
             ..Self::default()
         };
         if num_swa > 0 && policy.attn_window > 0 {
@@ -341,6 +357,8 @@ pub struct DeltaNetPolicy {
     pub hidden: usize,
     pub n_heads: usize,
     pub num_layers: usize,
+    /// Recurrent depth loops per event tick (`1..=8`, matching `MultiHeadPolicy::loops`).
+    pub loops: u8,
     pub attn_every: usize,
     pub attn_window: usize,
     pub moe_experts: usize,
@@ -396,6 +414,7 @@ impl DeltaNetPolicy {
         let hidden = parse_meta_usize(&parsed.meta, "hidden")?;
         let n_heads = parse_meta_usize(&parsed.meta, "n_heads")?;
         let num_layers = parse_meta_usize(&parsed.meta, "layers")?;
+        let loops = (parse_meta_opt(&parsed.meta, "loops", 1).clamp(1, 8)) as u8;
         if obs_dim == 0 || hidden == 0 || n_heads == 0 || num_layers == 0 {
             return Err(PolicyError::InvalidShape(
                 "deltanet obs_dim, hidden, n_heads, and layers must be > 0".into(),
@@ -563,6 +582,7 @@ impl DeltaNetPolicy {
             hidden,
             n_heads,
             num_layers,
+            loops,
             attn_every,
             attn_window,
             moe_experts,
@@ -585,8 +605,14 @@ impl DeltaNetPolicy {
 
     #[inline]
     pub fn step_trunk(&self, obs: &[f32], state: &mut DeltaNetState) {
-        self.encode(obs, state);
-        self.run_layers(state);
+        self.step_event_adaptive_with(
+            obs,
+            &crate::events::EventInput::default(),
+            state,
+            None,
+            None,
+            &SerialMatvec,
+        );
     }
 
     #[inline]
@@ -701,11 +727,63 @@ impl DeltaNetPolicy {
         bf16: Option<&DeltaNetBf16>,
         runner: &R,
     ) {
+        self.step_event_adaptive_with(obs, ev, state, None, bf16, runner);
+    }
+
+    /// Advance `state` with optional adaptive-depth halting (`0` allocs, mirroring
+    /// `MultiHeadPolicy::step_event_adaptive_with` 1:1).
+    /// Returns the number of recurrent depth loops executed (`>= 1`).
+    #[inline]
+    pub(crate) fn step_event_adaptive_with<R: MatvecRunner>(
+        &self,
+        obs: &[f32],
+        ev: &crate::events::EventInput<'_>,
+        state: &mut DeltaNetState,
+        adaptive: Option<crate::runtime::AdaptiveLoops>,
+        bf16: Option<&DeltaNetBf16>,
+        runner: &R,
+    ) -> u8 {
         self.encode(obs, state);
         if let Some(e) = &self.event {
             e.add_into(&mut state.x, ev);
         }
+        let (lo, hi, eps) = match adaptive {
+            Some(cfg) => {
+                let lo = cfg.min_loops.max(1);
+                (lo, cfg.max_loops.max(lo), cfg.delta_eps.max(0.0))
+            }
+            None => {
+                let l = self.loops.max(1);
+                (l, l, 0.0)
+            }
+        };
+        if hi == 1 {
+            self.run_layers_with(state, bf16, runner);
+            return 1;
+        }
+        let h = self.hidden;
+        assert!(
+            state.enc.len() >= h && state.prev_x.len() >= h,
+            "DeltaNetState enc/prev_x len smaller than hidden {h} for loops={hi}"
+        );
+        state.enc[..h].copy_from_slice(&state.x[..h]);
         self.run_layers_with(state, bf16, runner);
+        for step in 2..=hi {
+            state.prev_x[..h].copy_from_slice(&state.x[..h]);
+            state.x[..h].copy_from_slice(&state.enc[..h]);
+            self.run_layers_with(state, bf16, runner);
+            if step >= lo && eps > 0.0 {
+                let mut sq = 0.0f32;
+                for (&a, &b) in state.x[..h].iter().zip(&state.prev_x[..h]) {
+                    let d = a - b;
+                    sq = d.mul_add(d, sq);
+                }
+                if (sq / (h as f32)).sqrt() <= eps {
+                    return step;
+                }
+            }
+        }
+        hi
     }
 
     /// Look up immutable `(w, b, rows, cols)` for a layer matvec op (used by lock-free `RowAssist`).
@@ -777,11 +855,6 @@ impl DeltaNetPolicy {
                 Some((w, &exp.b2, h, moe.moe_ff))
             }
         }
-    }
-
-    #[inline]
-    fn run_layers(&self, state: &mut DeltaNetState) {
-        self.run_layers_with(state, None, &SerialMatvec);
     }
 
     #[inline]
@@ -1198,24 +1271,23 @@ impl DeltaNetPolicy {
         evs: &[crate::events::EventInput<'_>],
         bufs: &mut WaveBufs,
         states: &mut S,
-    ) {
-        self.step_events_batch_with(batch, obs_flat, evs, None, bufs, states);
+    ) -> u8 {
+        self.step_events_batch_with(batch, obs_flat, evs, None, None, bufs, states)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_events_batch_with<S: StateAccess<DeltaNetState>>(
         &self,
         batch: usize,
         obs_flat: &[f32],
         evs: &[crate::events::EventInput<'_>],
+        adaptive: Option<crate::runtime::AdaptiveLoops>,
         bf16: Option<&DeltaNetBf16>,
         bufs: &mut WaveBufs,
         states: &mut S,
-    ) {
+    ) -> u8 {
         debug_assert!((1..=WAVE_BATCH).contains(&batch));
-        let (h_dim, o_dim, n_heads, pd) =
-            (self.hidden, self.obs_dim, self.n_heads, self.proj_dim());
-        let (d, s_stride) = (h_dim / n_heads, (h_dim / n_heads) * (h_dim / n_heads));
-        let inv_sqrt_d = 1.0 / (d as f32).sqrt();
+        let (h_dim, o_dim) = (self.hidden, self.obs_dim);
         let n = wave_stride(batch);
 
         // 1. Batched encoder: [h_dim, o_dim] × [o_dim, n] -> [h_dim, n], then scatter + event tokens.
@@ -1245,15 +1317,93 @@ impl DeltaNetPolicy {
             }
         }
 
-        // 2. Batched layers (DeltaNet / SWA + optional expert-grouped MoE).
+        let (lo, hi, eps) = match adaptive {
+            Some(cfg) => {
+                let lo = cfg.min_loops.max(1);
+                (lo, cfg.max_loops.max(lo), cfg.delta_eps.max(0.0))
+            }
+            None => {
+                let l = self.loops.max(1);
+                (l, l, 0.0)
+            }
+        };
+        if hi > 1 {
+            bufs.enc_batch[..batch * h_dim].copy_from_slice(&bufs.x_batch[..batch * h_dim]);
+        }
+
+        let mut active = [0usize; WAVE_BATCH];
+        for (i, slot) in active.iter_mut().enumerate().take(batch) {
+            *slot = i;
+        }
+        let mut m = batch;
+        let mut ran = [1u8; WAVE_BATCH];
+
+        for step in 1..=hi {
+            if step >= 2 {
+                for &idx in &active[..m] {
+                    let range = idx * h_dim..(idx + 1) * h_dim;
+                    bufs.loop_prev[range.clone()].copy_from_slice(&bufs.x_batch[range.clone()]);
+                    bufs.x_batch[range.clone()].copy_from_slice(&bufs.enc_batch[range]);
+                }
+            }
+            self.run_layers_batch_with(&active[..m], bf16, bufs, states);
+            for &idx in &active[..m] {
+                ran[idx] = step;
+            }
+            if step >= 2 && step >= lo && eps > 0.0 && step < hi {
+                let mut next_m = 0usize;
+                for j in 0..m {
+                    let idx = active[j];
+                    let cur = &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim];
+                    let prev = &bufs.loop_prev[idx * h_dim..(idx + 1) * h_dim];
+                    let mut sq = 0.0f32;
+                    for (&a, &b) in cur.iter().zip(prev) {
+                        let d = a - b;
+                        sq = d.mul_add(d, sq);
+                    }
+                    if (sq / (h_dim as f32)).sqrt() > eps {
+                        active[next_m] = idx;
+                        next_m += 1;
+                    }
+                }
+                m = next_m;
+                if m == 0 {
+                    break;
+                }
+            }
+        }
+
+        // Mirror final latent onto each entity's `state.x`.
+        for i in 0..batch {
+            let src = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+            states.with_state(i, |st| st.x[..h_dim].copy_from_slice(src));
+        }
+        ran[batch - 1]
+    }
+
+    fn run_layers_batch_with<S: StateAccess<DeltaNetState>>(
+        &self,
+        active: &[usize],
+        bf16: Option<&DeltaNetBf16>,
+        bufs: &mut WaveBufs,
+        states: &mut S,
+    ) {
+        let m = active.len();
+        debug_assert!((1..=WAVE_BATCH).contains(&m));
+        let (h_dim, n_heads, pd) = (self.hidden, self.n_heads, self.proj_dim());
+        let (d, s_stride) = (h_dim / n_heads, (h_dim / n_heads) * (h_dim / n_heads));
+        let inv_sqrt_d = 1.0 / (d as f32).sqrt();
+        let n = wave_stride(m);
+
+        // Batched layers (DeltaNet / SWA + optional expert-grouped MoE) over `active[..m]`.
         for l in 0..self.num_layers {
-            // Parameter-free scale-safe Pre-RMSNorm written directly into K-major `x_t[r * n + i]`.
+            // Parameter-free scale-safe Pre-RMSNorm written directly into K-major `x_t[r * n + pos]`.
             bufs.x_t[..h_dim * n].fill(0.0);
-            for i in 0..batch {
-                let x = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+            for (pos, &idx) in active.iter().enumerate() {
+                let x = &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim];
                 let inv_rms = rmsnorm_inv(x);
                 for (r, &v) in x.iter().enumerate() {
-                    bufs.x_t[r * n + i] = v * inv_rms;
+                    bufs.x_t[r * n + pos] = v * inv_rms;
                 }
             }
 
@@ -1271,20 +1421,20 @@ impl DeltaNetPolicy {
                     &bufs.x_t,
                     qkv_dim,
                     h_dim,
-                    batch,
+                    m,
                     &mut bufs.y_t,
                 );
                 bufs.x_t[..h_dim * n].fill(0.0);
-                for i in 0..batch {
-                    states.with_state(i, |st| {
+                for (pos, &idx) in active.iter().enumerate() {
+                    states.with_state(idx, |st| {
                         std::mem::swap(&mut st.proj, &mut bufs.proj);
                         for r in 0..qkv_dim {
-                            st.proj[r] = bufs.y_t[r * n + i];
+                            st.proj[r] = bufs.y_t[r * n + pos];
                         }
                         Self::swa_attend(l, h_dim, n_heads, d, inv_sqrt_d, st);
                         std::mem::swap(&mut st.proj, &mut bufs.proj);
                         for r in 0..h_dim {
-                            bufs.x_t[r * n + i] = st.o[r];
+                            bufs.x_t[r * n + pos] = st.o[r];
                         }
                     });
                 }
@@ -1301,15 +1451,15 @@ impl DeltaNetPolicy {
                     &bufs.x_t,
                     pd,
                     h_dim,
-                    batch,
+                    m,
                     &mut bufs.y_t,
                 );
                 bufs.x_t[..h_dim * n].fill(0.0);
-                for i in 0..batch {
-                    states.with_state(i, |st| {
+                for (pos, &idx) in active.iter().enumerate() {
+                    states.with_state(idx, |st| {
                         std::mem::swap(&mut st.proj, &mut bufs.proj);
                         for r in 0..pd {
-                            st.proj[r] = bufs.y_t[r * n + i];
+                            st.proj[r] = bufs.y_t[r * n + pos];
                         }
                         Self::deltanet_recurrence(
                             l,
@@ -1323,26 +1473,18 @@ impl DeltaNetPolicy {
                         );
                         std::mem::swap(&mut st.proj, &mut bufs.proj);
                         for r in 0..h_dim {
-                            bufs.x_t[r * n + i] = st.o[r];
+                            bufs.x_t[r * n + pos] = st.o[r];
                         }
                     });
                 }
                 (wo, &layer.b_out)
             };
 
-            matmat_weight_fma4::<false>(
-                w_out,
-                b_out,
-                &bufs.x_t,
-                h_dim,
-                h_dim,
-                batch,
-                &mut bufs.y_t,
-            );
-            for i in 0..batch {
-                let dst = &mut bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+            matmat_weight_fma4::<false>(w_out, b_out, &bufs.x_t, h_dim, h_dim, m, &mut bufs.y_t);
+            for (pos, &idx) in active.iter().enumerate() {
+                let dst = &mut bufs.x_batch[idx * h_dim..(idx + 1) * h_dim];
                 for (r, xi) in dst.iter_mut().enumerate() {
-                    *xi += bufs.y_t[r * n + i];
+                    *xi += bufs.y_t[r * n + pos];
                 }
             }
 
@@ -1350,10 +1492,10 @@ impl DeltaNetPolicy {
                 let e_cnt = moe.experts.len().min(DELTANET_MAX_MOE_EXPERTS);
                 let (top_k, ff) = (moe.top_k.clamp(1, e_cnt), moe.moe_ff);
                 if self.moe_pre_norm {
-                    for i in 0..batch {
-                        let x = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+                    for &idx in active {
+                        let x = &bufs.x_batch[idx * h_dim..(idx + 1) * h_dim];
                         let inv_rms = rmsnorm_inv(x);
-                        let dst = &mut bufs.prev_x[i * h_dim..(i + 1) * h_dim];
+                        let dst = &mut bufs.prev_x[idx * h_dim..(idx + 1) * h_dim];
                         for (d_slot, &v) in dst.iter_mut().zip(x) {
                             *d_slot = v * inv_rms;
                         }
@@ -1365,10 +1507,10 @@ impl DeltaNetPolicy {
                     &bufs.x_batch
                 };
                 bufs.x_t[..h_dim * n].fill(0.0);
-                for i in 0..batch {
-                    let x = &moe_src[i * h_dim..(i + 1) * h_dim];
+                for (pos, &idx) in active.iter().enumerate() {
+                    let x = &moe_src[idx * h_dim..(idx + 1) * h_dim];
                     for (r, &v) in x.iter().enumerate() {
-                        bufs.x_t[r * n + i] = v;
+                        bufs.x_t[r * n + pos] = v;
                     }
                 }
                 matmat_fma4::<false>(
@@ -1377,16 +1519,16 @@ impl DeltaNetPolicy {
                     &bufs.x_t,
                     e_cnt,
                     h_dim,
-                    batch,
+                    m,
                     &mut bufs.y_t,
                 );
                 let mut item_exp = [[0usize; DELTANET_MAX_MOE_EXPERTS]; WAVE_BATCH];
                 let mut item_gate = [[0.0f32; DELTANET_MAX_MOE_EXPERTS]; WAVE_BATCH];
-                for i in 0..batch {
+                for pos in 0..m {
                     let mut probs = [0.0f32; DELTANET_MAX_MOE_EXPERTS];
                     let mut max_l = f32::NEG_INFINITY;
                     for (e, p) in probs.iter_mut().enumerate().take(e_cnt) {
-                        let lg = bufs.y_t[e * n + i];
+                        let lg = bufs.y_t[e * n + pos];
                         *p = lg;
                         max_l = max_l.max(lg);
                     }
@@ -1401,7 +1543,7 @@ impl DeltaNetPolicy {
                     }
                     let mut used = [false; DELTANET_MAX_MOE_EXPERTS];
                     let mut topk_sum = 0.0f32;
-                    for exp_slot in item_exp[i].iter_mut().take(top_k) {
+                    for exp_slot in item_exp[pos].iter_mut().take(top_k) {
                         let (mut best_e, mut best_p) = (0usize, f32::NEG_INFINITY);
                         for e in 0..e_cnt {
                             if !used[e] && probs[e] > best_p {
@@ -1414,27 +1556,29 @@ impl DeltaNetPolicy {
                     }
                     let inv_topk = 1.0 / topk_sum.max(1e-12);
                     for slot in 0..top_k {
-                        item_gate[i][slot] = probs[item_exp[i][slot]] * inv_topk;
+                        item_gate[pos][slot] = probs[item_exp[pos][slot]] * inv_topk;
                     }
                 }
 
                 let moe_bf16 = bf16.and_then(|b| b.moe_layers.get(l).and_then(Option::as_ref));
-                bufs.z_t[..batch * h_dim].fill(0.0);
+                for &idx in active {
+                    bufs.z_t[idx * h_dim..(idx + 1) * h_dim].fill(0.0);
+                }
                 for e in 0..e_cnt {
                     let mut active_idx = [0usize; WAVE_BATCH];
                     let mut active_gate = [0.0f32; WAVE_BATCH];
-                    let mut m = 0usize;
-                    for i in 0..batch {
+                    let mut em = 0usize;
+                    for (pos, &idx) in active.iter().enumerate() {
                         for slot in 0..top_k {
-                            if item_exp[i][slot] == e {
-                                active_idx[m] = i;
-                                active_gate[m] = item_gate[i][slot];
-                                m += 1;
+                            if item_exp[pos][slot] == e {
+                                active_idx[em] = idx;
+                                active_gate[em] = item_gate[pos][slot];
+                                em += 1;
                                 break;
                             }
                         }
                     }
-                    if m == 0 {
+                    if em == 0 {
                         continue;
                     }
                     let exp = &moe.experts[e];
@@ -1442,9 +1586,9 @@ impl DeltaNetPolicy {
                         Some(b) => (b.w1.as_ref(), b.w2.as_ref()),
                         None => (WeightRef::F32(&exp.w1), WeightRef::F32(&exp.w2)),
                     };
-                    let mn = wave_stride(m);
+                    let mn = wave_stride(em);
                     bufs.x_t[..h_dim * mn].fill(0.0);
-                    for (j, &idx) in active_idx[..m].iter().enumerate() {
+                    for (j, &idx) in active_idx[..em].iter().enumerate() {
                         let x = &moe_src[idx * h_dim..(idx + 1) * h_dim];
                         for (r, &v) in x.iter().enumerate() {
                             bufs.x_t[r * mn + j] = v;
@@ -1456,7 +1600,7 @@ impl DeltaNetPolicy {
                         &bufs.x_t,
                         ff,
                         h_dim,
-                        m,
+                        em,
                         &mut bufs.y_t,
                     );
                     for v in &mut bufs.y_t[..ff * mn] {
@@ -1468,10 +1612,10 @@ impl DeltaNetPolicy {
                         &bufs.y_t,
                         h_dim,
                         ff,
-                        m,
+                        em,
                         &mut bufs.x_t,
                     );
-                    for j in 0..m {
+                    for j in 0..em {
                         let (idx, gate) = (active_idx[j], active_gate[j]);
                         let acc = &mut bufs.z_t[idx * h_dim..(idx + 1) * h_dim];
                         for (r, a) in acc.iter_mut().enumerate() {
@@ -1479,28 +1623,24 @@ impl DeltaNetPolicy {
                         }
                     }
                 }
-                for (xi, &ai) in bufs.x_batch[..batch * h_dim]
-                    .iter_mut()
-                    .zip(&bufs.z_t[..batch * h_dim])
-                {
-                    *xi += ai;
+                for &idx in active {
+                    let range = idx * h_dim..(idx + 1) * h_dim;
+                    for (xi, &ai) in bufs.x_batch[range.clone()].iter_mut().zip(&bufs.z_t[range]) {
+                        *xi += ai;
+                    }
                 }
             }
         }
 
-        // 3. Optional Final RMSNorm + mirror final latent onto each entity's `state.x`.
+        // Optional Final RMSNorm applied per loop iteration (matches `run_layers_with`).
         if self.final_norm {
-            for i in 0..batch {
-                let x = &mut bufs.x_batch[i * h_dim..(i + 1) * h_dim];
+            for &idx in active {
+                let x = &mut bufs.x_batch[idx * h_dim..(idx + 1) * h_dim];
                 let inv_rms = rmsnorm_inv(x);
                 for v in x.iter_mut() {
                     *v *= inv_rms;
                 }
             }
-        }
-        for i in 0..batch {
-            let src = &bufs.x_batch[i * h_dim..(i + 1) * h_dim];
-            states.with_state(i, |st| st.x[..h_dim].copy_from_slice(src));
         }
     }
 
@@ -2076,6 +2216,9 @@ impl DeltaNetPolicy {
             "{{\"__metadata__\":{{\"arch\":\"deltanet\",\"obs_dim\":\"{}\",\"hidden\":\"{h}\",\"n_heads\":\"{}\",\"layers\":\"{}\"",
             self.obs_dim, self.n_heads, self.num_layers
         );
+        if self.loops > 1 {
+            let _ = write!(hdr, ",\"loops\":\"{}\"", self.loops.clamp(1, 8));
+        }
         push_input_schema(&mut hdr, input_schema);
         if self.moe_experts > 0 {
             let _ = write!(
@@ -2254,6 +2397,7 @@ mod tests {
             hidden,
             n_heads,
             num_layers: 1,
+            loops: 1,
             attn_every: 0,
             attn_window: 0,
             moe_experts: 0,
@@ -2355,6 +2499,7 @@ mod tests {
             hidden,
             n_heads,
             num_layers: 1,
+            loops: 1,
             attn_every: 0,
             attn_window: 0,
             moe_experts: 0,
@@ -2475,6 +2620,7 @@ mod tests {
             hidden,
             n_heads,
             num_layers: 2,
+            loops: 1,
             attn_every,
             attn_window,
             moe_experts,
@@ -2609,6 +2755,7 @@ mod tests {
             hidden,
             n_heads,
             num_layers: 4,
+            loops: 1,
             attn_every: 0,
             attn_window: 0,
             moe_experts,
@@ -2727,6 +2874,7 @@ mod tests {
             hidden,
             n_heads,
             num_layers: 1,
+            loops: 1,
             attn_every: 0,
             attn_window: 0,
             moe_experts: 2,
@@ -2808,5 +2956,162 @@ mod tests {
         }
         assert!(st_cap.s.iter().all(|v| v.is_finite()));
         assert!(st_cap.x.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn deltanet_loops_1_to_8_safetensors_wave_and_adaptive_halting() {
+        let (obs_dim, hidden, n_heads, num_layers) = (4, 8, 2, 2);
+        let proj_dim = 3 * hidden + 2 * n_heads;
+        let mut seed = 0x51a7_9b3eu64;
+        let mut next_f = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((seed >> 33) as i32) as f32 / (i32::MAX as f32)) * 0.15
+        };
+        let mk_layer = |nf: &mut dyn FnMut() -> f32| DeltaNetLayer {
+            w_in: (0..proj_dim * hidden).map(|_| nf()).collect(),
+            b_in: (0..proj_dim).map(|_| nf()).collect(),
+            w_out: (0..hidden * hidden).map(|_| nf()).collect(),
+            b_out: (0..hidden).map(|_| nf()).collect(),
+        };
+        let base_layers = vec![mk_layer(&mut next_f), mk_layer(&mut next_f)];
+        let enc_w: Vec<f32> = (0..hidden * obs_dim).map(|_| next_f()).collect();
+        let enc_b: Vec<f32> = (0..hidden).map(|_| next_f()).collect();
+        let head_w: Vec<f32> = (0..3 * hidden).map(|_| next_f()).collect();
+        let head_b: Vec<f32> = (0..3).map(|_| next_f()).collect();
+
+        struct SliceAccess<'a>(&'a mut [DeltaNetState]);
+        impl StateAccess<DeltaNetState> for SliceAccess<'_> {
+            fn with_state(&mut self, idx: usize, f: impl FnOnce(&mut DeltaNetState)) {
+                f(&mut self.0[idx]);
+            }
+        }
+
+        for loops in [1u8, 2, 4, 8] {
+            let pol = DeltaNetPolicy {
+                obs_dim,
+                hidden,
+                n_heads,
+                num_layers,
+                loops,
+                attn_every: 0,
+                attn_window: 0,
+                moe_experts: 0,
+                moe_top_k: 0,
+                moe_ff: 0,
+                moe_pre_norm: false,
+                final_norm: true,
+                g_logit_cap: Some(8.0),
+                enc_w: enc_w.clone(),
+                enc_b: enc_b.clone(),
+                layers: base_layers.clone(),
+                swa_layers: Vec::new(),
+                moe_layers: Vec::new(),
+                heads: vec![DecisionHead::with_kind(
+                    "act",
+                    HeadKind::Discrete,
+                    3,
+                    hidden,
+                    head_w.clone(),
+                    head_b.clone(),
+                )
+                .unwrap()],
+                critic_w: Vec::new(),
+                critic_b: Vec::new(),
+                event: None,
+            };
+            let bytes = pol.to_safetensors_bytes(&test_schema(obs_dim));
+            let loaded = DeltaNetPolicy::from_safetensors_bytes(&bytes).unwrap();
+            assert_eq!(loaded.loops, loops);
+            let (rp, _) = crate::runtime::RuntimePolicy::from_bytes(&bytes, obs_dim).unwrap();
+            assert_eq!(rp.loops(), loops);
+
+            // Exact equivalence: 1 tick of `loops = K` equals repeating the same encoded obs `K`
+            // times on a `loops = 1` clone!
+            let mut pol1 = loaded.clone();
+            pol1.loops = 1;
+            let mut st_k = loaded.new_state();
+            let mut st_ref = pol1.new_state();
+            let ev = crate::events::EventInput::default();
+            for step in 0..3 {
+                let obs = [0.3 + step as f32 * 0.2, -0.4, 0.5 - step as f32 * 0.1, 0.1];
+                let ran = loaded.step_event_adaptive_with(
+                    &obs,
+                    &ev,
+                    &mut st_k,
+                    None,
+                    None,
+                    &SerialMatvec,
+                );
+                assert_eq!(ran, loops);
+                for _ in 0..loops {
+                    pol1.step_event(&obs, &ev, &mut st_ref);
+                }
+                for (a, b) in st_k.x.iter().zip(&st_ref.x) {
+                    assert!(
+                        (a - b).abs() < 1e-6,
+                        "loops={loops} step={step}: {a} vs {b}"
+                    );
+                }
+            }
+
+            // Single-step vs wave-batch parity (including adaptive early-exit).
+            let mut s_single = [loaded.new_state(), loaded.new_state(), loaded.new_state()];
+            let mut s_batch = [loaded.new_state(), loaded.new_state(), loaded.new_state()];
+            let mut bufs = WaveBufs::default();
+            bufs.ensure(&rp);
+            let evs = [ev, ev, ev];
+            let obs_all = [
+                [0.2, -0.3, 0.5, -0.1],
+                [-0.4, 0.6, -0.2, 0.3],
+                [0.7, -0.5, 0.1, 0.4],
+            ];
+            let adaptive = (loops >= 4).then_some(crate::runtime::AdaptiveLoops {
+                min_loops: 2,
+                max_loops: loops,
+                delta_eps: 0.5,
+            });
+            let mut obs_flat = Vec::with_capacity(3 * obs_dim);
+            let mut last_ran = 1u8;
+            for (i, o) in obs_all.iter().enumerate() {
+                last_ran = loaded.step_event_adaptive_with(
+                    o,
+                    &ev,
+                    &mut s_single[i],
+                    adaptive,
+                    None,
+                    &SerialMatvec,
+                );
+                obs_flat.extend_from_slice(o);
+            }
+            let mut acc = SliceAccess(&mut s_batch);
+            let wave_ran = loaded
+                .step_events_batch_with(3, &obs_flat, &evs, adaptive, None, &mut bufs, &mut acc);
+            assert_eq!(wave_ran, last_ran);
+            for i in 0..3 {
+                for (a, b) in s_single[i].x.iter().zip(&s_batch[i].x) {
+                    assert!(
+                        (a - b).abs() < 1e-5,
+                        "wave parity loops={loops} ent={i}: {a} vs {b}"
+                    );
+                }
+            }
+            if loops == 8 {
+                // High delta_eps must halt early (< 8 loops) on converged tiny weights.
+                let mut st_halt = loaded.new_state();
+                let halted = loaded.step_event_adaptive_with(
+                    &obs_all[0],
+                    &ev,
+                    &mut st_halt,
+                    Some(crate::runtime::AdaptiveLoops {
+                        min_loops: 2,
+                        max_loops: 8,
+                        delta_eps: 10.0,
+                    }),
+                    None,
+                    &SerialMatvec,
+                );
+                assert_eq!(halted, 2, "expected early halt at min_loops=2");
+            }
+        }
     }
 }

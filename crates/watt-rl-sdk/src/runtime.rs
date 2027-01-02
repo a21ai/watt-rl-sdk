@@ -36,6 +36,8 @@ pub(crate) struct WaveBufs {
     pub(crate) y_t: Vec<f32>,
     pub(crate) z_t: Vec<f32>,
     pub(crate) prev_x: Vec<f32>,
+    pub(crate) enc_batch: Vec<f32>,
+    pub(crate) loop_prev: Vec<f32>,
     pub(crate) proj: Vec<f32>,
 }
 
@@ -43,7 +45,7 @@ impl WaveBufs {
     pub(crate) fn ensure(&mut self, policy: &RuntimePolicy) {
         let h = policy.hidden();
         let obs = policy.input_dim();
-        let (x_rows, y_rows, z_rows, need_prev, proj_len) = match policy {
+        let (x_rows, y_rows, z_rows, need_prev, need_dn_loop, proj_len) = match policy {
             RuntimePolicy::DeltaNet(p) => {
                 let y = p.proj_dim().max(3 * h).max(p.moe_ff).max(h);
                 (
@@ -51,10 +53,11 @@ impl WaveBufs {
                     y,
                     h.max(p.moe_ff),
                     p.moe_pre_norm,
+                    true,
                     p.proj_dim(),
                 )
             }
-            RuntimePolicy::MultiHead(_) => (obs.max(h), 3 * h, h, true, 0),
+            RuntimePolicy::MultiHead(_) => (obs.max(h), 3 * h, h, true, false, 0),
         };
         let resize = |v: &mut Vec<f32>, want: usize| {
             if v.len() < want {
@@ -68,6 +71,10 @@ impl WaveBufs {
         if need_prev {
             resize(&mut self.prev_x, WAVE_BATCH * h);
         }
+        if need_dn_loop {
+            resize(&mut self.enc_batch, WAVE_BATCH * h);
+            resize(&mut self.loop_prev, WAVE_BATCH * h);
+        }
         if proj_len > 0 {
             resize(&mut self.proj, proj_len);
         }
@@ -76,13 +83,15 @@ impl WaveBufs {
 
 /// Per-shard reusable single-step scratch attached to compact [`DeltaNetState`]s via zero-alloc
 /// `Vec` header swaps during single-event `step_shard`, keeping per-entity states free of
-/// transient `proj`/`moe_*` scratch (`-20 KB` RAM per `DeltaNet` entity).
+/// transient `proj`/`moe_*`/`enc`/`prev_x` scratch (`-24 KB` RAM per `DeltaNet` entity).
 #[derive(Debug, Default)]
 pub(crate) struct StepScratch {
     proj: Vec<f32>,
     moe_hidden: Vec<f32>,
     moe_out: Vec<f32>,
     moe_acc: Vec<f32>,
+    enc: Vec<f32>,
+    prev_x: Vec<f32>,
 }
 
 impl StepScratch {
@@ -99,9 +108,13 @@ impl StepScratch {
                 resize(&mut self.moe_hidden, 0);
                 resize(&mut self.moe_out, 0);
                 resize(&mut self.moe_acc, 0);
+                resize(&mut self.enc, 0);
+                resize(&mut self.prev_x, 0);
             }
             RuntimePolicy::DeltaNet(p) => {
                 resize(&mut self.proj, p.proj_dim());
+                resize(&mut self.enc, p.hidden);
+                resize(&mut self.prev_x, p.hidden);
                 if p.moe_experts > 0 && p.moe_ff > 0 {
                     resize(&mut self.moe_hidden, p.moe_ff);
                     resize(&mut self.moe_out, p.hidden);
@@ -133,6 +146,8 @@ impl StepScratch {
         std::mem::swap(&mut st.moe_hidden, &mut scratch.moe_hidden);
         std::mem::swap(&mut st.moe_out, &mut scratch.moe_out);
         std::mem::swap(&mut st.moe_acc, &mut scratch.moe_acc);
+        std::mem::swap(&mut st.enc, &mut scratch.enc);
+        std::mem::swap(&mut st.prev_x, &mut scratch.prev_x);
     }
 }
 
@@ -414,7 +429,13 @@ impl RuntimePolicy {
                     1
                 }
             }
-            Self::DeltaNet(_) => 1,
+            Self::DeltaNet(p) => {
+                if p.loops > 1 {
+                    p.loops
+                } else {
+                    1
+                }
+            }
         }
     }
 
@@ -430,10 +451,14 @@ impl RuntimePolicy {
         runner: &R,
     ) -> Result<u8, PolicyError> {
         let ran = match (self, state) {
-            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => {
-                p.step_event_with(obs, ev, st, quant.and_then(BulkQuant::as_deltanet), runner);
-                1
-            }
+            (Self::DeltaNet(p), RuntimeState::DeltaNet(st)) => p.step_event_adaptive_with(
+                obs,
+                ev,
+                st,
+                adaptive,
+                quant.and_then(BulkQuant::as_deltanet),
+                runner,
+            ),
             (Self::MultiHead(p), RuntimeState::Recurrent(st)) => p.step_event_adaptive_with(
                 obs,
                 ev,
@@ -844,6 +869,7 @@ mod tests {
             hidden,
             n_heads,
             num_layers: 1,
+            loops: 1,
             attn_every: 0,
             attn_window: 0,
             moe_experts: 0,

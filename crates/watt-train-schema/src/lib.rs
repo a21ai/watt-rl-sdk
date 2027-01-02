@@ -161,6 +161,7 @@ field_table!(Wt02TrainConfig, "wt02", backbones BACKBONES, retired [
     sim_acts: Skip, Some("--sim-acts");
     no_act_teacher: Skip, Some("--no-act-teacher");
     jepa_weight: SkipZero, Some("--jepa-weight");
+    world_model_weight: Skip, Some("--world-model-weight");
     diloco_sync_every: SkipZero, Some("--diloco-sync-every");
     diloco_workers: SkipZero, None;
     optimizer: Skip, Some("--optimizer");
@@ -426,8 +427,8 @@ fn check_arch(
 }
 
 fn check_loops(ctx: &'static str, v: Option<u8>) -> Result<(), SchemaError> {
-    if v.is_some_and(|l| !(1..=4).contains(&l)) {
-        return fail(ctx, "loops", "must be in 1..=4");
+    if v.is_some_and(|l| !(1..=8).contains(&l)) {
+        return fail(ctx, "loops", "must be in 1..=8");
     }
     Ok(())
 }
@@ -638,6 +639,15 @@ impl TrainJobSpec {
                     if let Some(w) = c.jepa_weight {
                         if !(w.is_finite() && (0.0..=10.0).contains(&w)) {
                             return fail("wt02", "jepa_weight", "must be finite in 0.0..=10.0");
+                        }
+                    }
+                    if let Some(w) = c.world_model_weight {
+                        if !(w.is_finite() && (0.0..=10.0).contains(&w)) {
+                            return fail(
+                                "wt02",
+                                "world_model_weight",
+                                "must be finite in 0.0..=10.0",
+                            );
                         }
                     }
                     if c.diloco_sync_every == Some(0) {

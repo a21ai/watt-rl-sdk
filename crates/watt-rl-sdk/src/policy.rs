@@ -1557,6 +1557,7 @@ mod int8_tests {
             hidden: h,
             n_heads: nh,
             num_layers: layers,
+            loops: 1,
             attn_every: 0,
             attn_window: 0,
             moe_experts: experts,
